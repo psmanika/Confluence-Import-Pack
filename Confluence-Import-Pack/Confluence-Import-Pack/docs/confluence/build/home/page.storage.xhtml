@@ -1,0 +1,40 @@
+<p>Design, diagrams and infrastructure-as-code for an AI voice agent platform on Azure: Azure OpenAI (Realtime), Speech, AI Search and Microsoft Foundry kept fully private behind Private Endpoints, with Application Gateway WAF and Azure Communication Services as the only public entry points.</p>
+<p><ac:image ac:alt="Azure architecture and network design" ac:width="1000"><ri:attachment ri:filename="architecture-network.png"/></ac:image></p>
+<h2 id="pages-in-this-section">Pages in this section</h2>
+<table data-layout="full-width">
+<thead>
+<tr>
+<th>Page</th>
+<th>What it covers</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PoC – Overview</td>
+<td>Summary, success criteria, plan, risks and decisions for the 4-6 week PoC</td>
+</tr>
+<tr>
+<td>PoC – High-Level Design</td>
+<td>Scope, cloud solution design, network design, network flow, path to production</td>
+</tr>
+<tr>
+<td>Solution Design (target state)</td>
+<td>Full design: networking, Private Endpoints and DNS, AI connectivity, routing, real-time voice, observability, DR, security, IaC, runbook</td>
+</tr>
+<tr>
+<td>Architecture diagrams</td>
+<td>Azure-icon architecture/network design and network flow, with editable draw.io source</td>
+</tr>
+<tr>
+<td>Deployment guide (Terraform)</td>
+<td>Prerequisites, PoC deploy, post-deployment steps, CI/CD</td>
+</tr>
+<tr>
+<td>Changelog</td>
+<td>Release notes for the design pack and code</td>
+</tr>
+</tbody>
+</table>
+<h2 id="source-of-truth">Source of truth</h2>
+<p>These pages are generated from the <code>ai-voice-platform</code> Git repository (<code>docs/confluence</code>). Edit the Markdown in the repository and run <code>python3 tools/confluence.py push</code>, or edit in Confluence and run <code>python3 tools/confluence.py pull</code> to bring changes back into the repository for review.</p>
+<ac:structured-macro ac:name="info"><ac:rich-text-body><p>This page is generated from the ai-voice-platform Git repository (docs/confluence/home.md). Edit the source and re-publish, or pull changes back with tools/confluence.py pull.</p></ac:rich-text-body></ac:structured-macro>

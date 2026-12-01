@@ -1,0 +1,17 @@
+Azure-icon diagrams for the AI Voice Platform PoC. The editable source is {{AI-Voice-PoC-Azure-Diagrams.drawio}} (open it with draw.io / diagrams.net or the draw.io for Confluence app); {{AI-Voice-PoC-Azure-Diagrams.pdf}} is the printable version.
+
+h2. {anchor:architecture-and-network-design}Architecture and network design
+!architecture-network.png|alt=Azure architecture and network design!
+
+Only the Application Gateway subnet accepts internet traffic. Every AI and data service has public access disabled and is reached through a Private Endpoint in {{snet-pe}}; Private DNS zones linked to both VNets resolve service names to private IPs. Engineers reach private services through Azure Bastion and the jump VM.
+
+h2. {anchor:network-flow-for-one-call}Network flow for one call
+!network-flow.png|alt=Network flow for one call!
+
+Call audio crosses the internet only between Azure Communication Services and Application Gateway. Everything after the WAF stays on the private network: the voice gateway streams audio to Azure OpenAI Realtime over its Private Endpoint, and tool calls go through API Management to the enterprise API.
+
+h2. {anchor:legend}Legend
+|| Line || Meaning ||
+| Orange | Internet, TLS 1.2\+ |
+| Blue | Private network (VNet, Private Endpoint) |
+| Grey dashed | Private Link / DNS zone link |

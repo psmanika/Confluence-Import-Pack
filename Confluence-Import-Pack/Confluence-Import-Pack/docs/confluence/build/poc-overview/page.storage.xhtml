@@ -1,0 +1,391 @@
+<ac:structured-macro ac:name="toc"><ac:parameter ac:name="maxLevel">2</ac:parameter></ac:structured-macro><ac:structured-macro ac:name="info"><ac:rich-text-body><p>A 4-6 week proof of concept to prove that an AI voice agent can answer real phone calls on Azure with every AI service kept private. The PoC uses the production security pattern (Private Endpoints, managed identities, WAF ingress) at the lowest cost, and is deployed from the same Terraform code that will run production.</p>
+</ac:rich-text-body></ac:structured-macro>
+<table data-layout="full-width">
+<thead>
+<tr>
+<th>Field</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Status</td>
+<td><strong>PoC - In design</strong></td>
+</tr>
+<tr>
+<td>Owner</td>
+<td>Mankandan</td>
+</tr>
+<tr>
+<td>Region / subscription</td>
+<td>UK South, single PoC subscription</td>
+</tr>
+<tr>
+<td>Duration</td>
+<td>4-6 weeks</td>
+</tr>
+<tr>
+<td>Repository</td>
+<td><em>[add repository link]</em></td>
+</tr>
+<tr>
+<td>Design documents</td>
+<td>PoC HLD, Solution Design, Combined design pack (see Attachments)</td>
+</tr>
+<tr>
+<td>Last updated</td>
+<td>29 Nov 2026</td>
+</tr>
+</tbody>
+</table>
+<h2 id="1-purpose-and-scope">1. Purpose and scope</h2>
+<p><strong>In scope:</strong> hub and spoke networking, Private Endpoints and private DNS, Azure OpenAI (Realtime + GPT-4o), Speech, AI Search, Microsoft Foundry, API Management as AI gateway, Application Gateway WAF with WebSocket routing, Container Apps voice gateway, Azure Communication Services telephony, monitoring and alerting.</p>
+<p><strong>Out of scope for the PoC:</strong> Azure Firewall, VPN/ExpressRoute, DNS Private Resolver, multi-region / zone redundancy, production data, CCaaS integration.</p>
+<h2 id="2-success-criteria">2. Success criteria</h2>
+<table data-layout="full-width">
+<thead>
+<tr>
+<th>#</th>
+<th>Criterion</th>
+<th>Target</th>
+<th>How it is verified</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>PSTN call answered by the AI agent, which looks up a record through a mock enterprise API</td>
+<td>End-to-end call completes</td>
+<td>Test call script, App Insights trace</td>
+</tr>
+<tr>
+<td>2</td>
+<td>End of caller speech to first agent audio</td>
+<td>&lt; 1.5 s (p95) at 10 concurrent calls</td>
+<td>Load test, custom metric time-to-first-audio</td>
+</tr>
+<tr>
+<td>3</td>
+<td>All AI and data endpoints private</td>
+<td>Resolve to 10.110.4.x; public access refused</td>
+<td><code>scripts/test-private-connectivity.sh</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td>Every call traceable end to end</td>
+<td>One call ID across App Gateway, voice gateway, APIM, OpenAI</td>
+<td>Application Insights transaction search</td>
+</tr>
+</tbody>
+</table>
+<h2 id="3-architecture">3. Architecture</h2>
+<p><ac:image ac:alt="Azure architecture and network design" ac:width="1000"><ri:attachment ri:filename="architecture-network.png"/></ac:image></p>
+<table data-layout="full-width">
+<thead>
+<tr>
+<th>Layer</th>
+<th>Components</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Channels</td>
+<td>PSTN test calls, web test client (WebSocket)</td>
+<td>Test numbers only, no customer data</td>
+</tr>
+<tr>
+<td>Ingress</td>
+<td>Azure Communication Services, Application Gateway WAF v2, API Management (Developer)</td>
+<td>App Gateway is the only public endpoint in the VNet</td>
+</tr>
+<tr>
+<td>Compute</td>
+<td>Voice gateway (Container Apps), mock enterprise API (Container Apps)</td>
+<td>Voice gateway is the only component the team builds</td>
+</tr>
+<tr>
+<td>AI services</td>
+<td>Azure OpenAI (gpt-realtime, gpt-4o, embeddings), Speech, AI Search (Basic), Foundry project</td>
+<td>Public access disabled, local (key) auth off</td>
+</tr>
+<tr>
+<td>Data and security</td>
+<td>Key Vault, Storage (LRS), Container Registry (Premium), managed identities</td>
+<td>RBAC only, no keys</td>
+</tr>
+<tr>
+<td>Operations</td>
+<td>Log Analytics, Application Insights, metric alerts, Terraform + GitHub Actions</td>
+<td>Diagnostics from every resource</td>
+</tr>
+</tbody>
+</table>
+<h2 id="4-network-design">4. Network design</h2>
+<table data-layout="full-width">
+<thead>
+<tr>
+<th>VNet / subnet</th>
+<th>CIDR</th>
+<th>Contents</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Spoke VNet</strong></td>
+<td>10.110.0.0/20</td>
+<td>AI and voice workloads</td>
+</tr>
+<tr>
+<td>snet-appgw</td>
+<td>10.110.0.0/24</td>
+<td>Application Gateway WAF v2 (public IP + private IP 10.110.0.10)</td>
+</tr>
+<tr>
+<td>snet-apim</td>
+<td>10.110.1.0/24</td>
+<td>API Management Developer, internal VNet mode</td>
+</tr>
+<tr>
+<td>snet-aca</td>
+<td>10.110.2.0/23</td>
+<td>Container Apps environment (internal): voice gateway, mock API</td>
+</tr>
+<tr>
+<td>snet-pe</td>
+<td>10.110.4.0/24</td>
+<td>Private Endpoints: OpenAI, Speech, AI Search, Foundry, Key Vault, Blob, ACR</td>
+</tr>
+<tr>
+<td><strong>Hub VNet</strong></td>
+<td>10.100.0.0/22</td>
+<td>Shared services</td>
+</tr>
+<tr>
+<td>AzureBastionSubnet</td>
+<td>10.100.0.128/26</td>
+<td>Azure Bastion</td>
+</tr>
+<tr>
+<td>snet-mgmt</td>
+<td>10.100.2.0/24</td>
+<td>Jump VM, self-hosted CI runner</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>NSGs:</strong> only <code>snet-appgw</code> accepts internet traffic (443). <code>snet-pe</code> accepts 443 only from App Gateway, APIM, Container Apps and management subnets.</li>
+<li><strong>DNS:</strong> Private DNS zones (<code>privatelink.*</code>, <code>azure-api.net</code>, Container Apps domain) are linked to both VNets, so every service name resolves to its private IP.</li>
+<li><strong>Admin access:</strong> engineers use Azure Bastion and the jump VM to reach private services (Foundry portal, testing).</li>
+</ul>
+<h2 id="5-network-flow-one-call">5. Network flow (one call)</h2>
+<p><ac:image ac:alt="Network flow for one call" ac:width="1000"><ri:attachment ri:filename="network-flow.png"/></ac:image></p>
+<ol type="1">
+<li>ACS receives the PSTN call.</li>
+<li>ACS raises the call event to <code>https://&lt;host&gt;/acs/events</code> through the App Gateway WAF.</li>
+<li>The voice gateway answers the call through the ACS Call Automation API.</li>
+<li>ACS opens the media WebSocket to <code>wss://&lt;host&gt;/voice/media</code>.</li>
+<li>The voice gateway streams audio to Azure OpenAI Realtime over its Private Endpoint.</li>
+<li>OpenAI returns the response audio.</li>
+<li>Tool calls go through API Management (managed identity, token limits) to the mock enterprise API.</li>
+<li>Agent audio returns to the caller over the same WebSocket.</li>
+</ol>
+<ac:structured-macro ac:name="note"><ac:rich-text-body><p>Call audio crosses the internet only between ACS and Application Gateway. Everything after the WAF stays on the private network.</p>
+</ac:rich-text-body></ac:structured-macro>
+<h2 id="6-security-controls">6. Security controls</h2>
+<ul>
+<li>Public network access disabled on OpenAI, Speech, AI Search, Foundry, Key Vault, Storage and Container Registry.</li>
+<li>Local (key) authentication disabled; managed identities with least-privilege data-plane roles.</li>
+<li>Single public ingress through Application Gateway WAF (OWASP DRS 2.1 + bot rules; Detection mode first, then Prevention).</li>
+<li>TLS 1.2+ end to end. ACS data location set to UK.</li>
+<li>No real customer data in PoC test calls; recordings and transcripts deleted after 30 days.</li>
+</ul>
+<h2 id="7-deployment">7. Deployment</h2>
+<p>The PoC is deployed from the <code>ai-voice-platform</code> repository with <code>infra/env/poc.tfvars</code> (<code>deploy_firewall = false</code>, <code>deploy_dns_resolver = false</code>).</p>
+<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">bash</ac:parameter><ac:plain-text-body><![CDATA[make validate
+make plan ENV=poc
+make apply]]></ac:plain-text-body></ac:structured-macro>
+<p><strong>Post-deployment steps</strong></p>
+<ol type="1">
+<li>Create the public DNS record for the App Gateway hostname.</li>
+<li>Install a publicly trusted TLS certificate on the App Gateway listener (required for ACS).</li>
+<li>Approve AI Search shared private links: <code>scripts/approve-shared-private-links.sh &lt;resource-group&gt;</code>.</li>
+<li>Build and push the voice gateway image to ACR, then update <code>voice_gateway_image</code> and re-apply.</li>
+<li>Buy or port an ACS phone number and create the Event Grid IncomingCall subscription.</li>
+<li>Run <code>scripts/test-private-connectivity.sh</code> from the jump VM.</li>
+</ol>
+<ac:structured-macro ac:name="warning"><ac:rich-text-body><p>The Terraform has been syntax- and reference-checked but not yet applied. Run <code>terraform validate</code> and a PoC deployment before relying on it.</p>
+</ac:rich-text-body></ac:structured-macro>
+<h2 id="8-proposed-plan">8. Proposed plan</h2>
+<table data-layout="full-width">
+<thead>
+<tr>
+<th>Week</th>
+<th>Activity</th>
+<th>Exit check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Deploy PoC infrastructure, DNS and TLS; connectivity tests</td>
+<td>All endpoints private; App Gateway healthy</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Voice gateway MVP: answer call, stream to OpenAI Realtime</td>
+<td>First AI-answered test call</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Tool calls via APIM to mock API; AI Search grounding</td>
+<td>Criterion 1 met</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Load test (10 concurrent calls), tracing, alert tuning</td>
+<td>Criteria 2 and 4 met</td>
+</tr>
+<tr>
+<td>5-6</td>
+<td>Security review, findings, production recommendation</td>
+<td>Sign-off to proceed / change</td>
+</tr>
+</tbody>
+</table>
+<h2 id="9-poc-vs-production">9. PoC vs production</h2>
+<table data-layout="full-width">
+<thead>
+<tr>
+<th>Component</th>
+<th>PoC</th>
+<th>Production</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Egress control</td>
+<td>NSGs only</td>
+<td>Azure Firewall with forced egress</td>
+</tr>
+<tr>
+<td>DNS</td>
+<td>Private zones linked to VNets</td>
+<td>DNS Private Resolver + on-prem forwarders</td>
+</tr>
+<tr>
+<td>Hybrid / admin</td>
+<td>Bastion + jump VM</td>
+<td>ExpressRoute / VPN gateway</td>
+</tr>
+<tr>
+<td>API Management</td>
+<td>Developer, internal</td>
+<td>Premium, zone-redundant, multi-region</td>
+</tr>
+<tr>
+<td>App Gateway</td>
+<td>1-3 instances</td>
+<td>2-10 instances across zones</td>
+</tr>
+<tr>
+<td>Container Apps</td>
+<td>Consumption / small dedicated profile</td>
+<td>Dedicated voice profile, zone-redundant</td>
+</tr>
+<tr>
+<td>Azure OpenAI</td>
+<td>One account</td>
+<td>Primary + secondary pool, PTU for baseline</td>
+</tr>
+<tr>
+<td>AI Search</td>
+<td>Basic, 1 replica</td>
+<td>Standard, 3 replicas</td>
+</tr>
+<tr>
+<td>Storage</td>
+<td>LRS</td>
+<td>ZRS / GZRS</td>
+</tr>
+</tbody>
+</table>
+<h2 id="10-risks-and-open-questions">10. Risks and open questions</h2>
+<table data-layout="full-width">
+<thead>
+<tr>
+<th>Item</th>
+<th>Impact</th>
+<th>Mitigation / next step</th>
+<th>Owner</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>UK phone number verification lead time</td>
+<td>Delays PSTN testing</td>
+<td>Order ACS number in week 1; use web test client meanwhile</td>
+<td>TBC</td>
+</tr>
+<tr>
+<td>gpt-realtime availability / quota in UK South</td>
+<td>Higher latency or blocked testing</td>
+<td>Confirm quota early; GlobalStandard deployment as fallback</td>
+<td>TBC</td>
+</tr>
+<tr>
+<td>Which enterprise API to mock</td>
+<td>Tool-call scenario unclear</td>
+<td>Agree one lookup use case with the business</td>
+<td>TBC</td>
+</tr>
+<tr>
+<td>Test calls containing real customer data</td>
+<td>Data protection exposure</td>
+<td>Synthetic data only; confirm with risk team</td>
+<td>TBC</td>
+</tr>
+<tr>
+<td>Data residency for OpenAI DR (outside UK)</td>
+<td>Production design change</td>
+<td>Risk team decision before production design sign-off</td>
+<td>TBC</td>
+</tr>
+</tbody>
+</table>
+<h2 id="11-decisions">11. Decisions</h2>
+<table data-layout="full-width">
+<thead>
+<tr>
+<th>Date</th>
+<th>Decision</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>27 Nov 2026</td>
+<td>Private-by-default design; all AI services behind Private Endpoints with key auth disabled</td>
+</tr>
+<tr>
+<td>27 Nov 2026</td>
+<td>App Gateway routes voice WebSockets directly to the voice gateway; APIM handles synchronous AI calls</td>
+</tr>
+<tr>
+<td>27 Nov 2026</td>
+<td>Terraform (azurerm 4.x + azapi) as IaC; GitHub Actions with OIDC</td>
+</tr>
+<tr>
+<td>27 Nov 2026</td>
+<td>PoC drops Firewall, VPN and DNS Resolver; same code with toggles for production</td>
+</tr>
+</tbody>
+</table>
+<h2 id="12-attachments-and-links">12. Attachments and links</h2>
+<ul>
+<li><code>AI-Voice-PoC-HLD.pdf</code> – PoC high-level design</li>
+<li><code>AI-Voice-Platform-Solution-Design.pdf</code> – target-state solution design</li>
+<li><code>00-AI-Voice-Platform-Bundle.pdf</code> – combined design pack</li>
+<li><code>AI-Voice-PoC-Azure-Diagrams.drawio</code> – editable diagrams (open with the draw.io for Confluence app)</li>
+<li>Repository: <em>[add repository link]</em></li>
+</ul>
+<ac:structured-macro ac:name="info"><ac:rich-text-body><p>This page is generated from the ai-voice-platform Git repository (docs/confluence/AI-Voice-Platform-PoC.md). Edit the source and re-publish, or pull changes back with tools/confluence.py pull.</p></ac:rich-text-body></ac:structured-macro>

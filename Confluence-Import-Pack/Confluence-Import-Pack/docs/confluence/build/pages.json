@@ -1,0 +1,23 @@
+{
+  "_comment": "Page tree published to Confluence. Order matters: parents before children. Paths are relative to the repository root.",
+  "pages": [
+    {"key": "home", "title": "AI Voice Platform on Azure", "parent": null,
+     "source": "docs/confluence/home.md", "toc": false, "attachments": []},
+    {"key": "poc-overview", "title": "PoC – Overview", "parent": "home",
+     "source": "docs/confluence/AI-Voice-Platform-PoC.md", "toc": true,
+     "attachments": ["docs/exports/00-AI-Voice-Platform-Bundle.pdf", "diagrams/AI-Voice-PoC-Azure-Diagrams.drawio"]},
+    {"key": "poc-hld", "title": "PoC – High-Level Design", "parent": "home",
+     "source": "docs/poc-hld/README.md", "toc": true,
+     "attachments": ["docs/exports/AI-Voice-PoC-HLD.pdf", "docs/exports/AI-Voice-PoC-HLD.docx"]},
+    {"key": "solution-design", "title": "Solution Design (target state)", "parent": "home",
+     "source": "docs/solution-design/README.md", "toc": true,
+     "attachments": ["docs/exports/AI-Voice-Platform-Solution-Design.pdf", "docs/exports/AI-Voice-Platform-Solution-Design.docx"]},
+    {"key": "diagrams", "title": "Architecture diagrams", "parent": "home",
+     "source": "diagrams/README.md", "toc": false,
+     "attachments": ["diagrams/AI-Voice-PoC-Azure-Diagrams.drawio", "diagrams/AI-Voice-PoC-Azure-Diagrams.pdf"]},
+    {"key": "deployment-guide", "title": "Deployment guide (Terraform)", "parent": "home",
+     "source": "docs/deployment-guide.md", "toc": true, "attachments": []},
+    {"key": "changelog", "title": "Changelog", "parent": "home",
+     "source": "CHANGELOG.md", "toc": false, "attachments": []}
+  ]
+}

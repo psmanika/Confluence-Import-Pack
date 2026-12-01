@@ -1,0 +1,371 @@
+{toc:maxLevel=2}
+
+Nov 27, 2026 · Mankandan
+
+h2. {anchor:1-overview}1. Overview
+The platform runs AI and real-time voice workloads in a private-by-default Azure spoke: every AI service (Azure OpenAI, AI Search, Speech, Microsoft Foundry) is reachable only over Private Endpoints, and the only public entry points are a WAF-protected Application Gateway and Azure Communication Services. All of it is deployed by the Terraform codebase that accompanies this document.
+
+*In scope:* landing-zone networking (hub-spoke), private connectivity and DNS, AI and voice service configuration, API exposure and traffic routing, WebSocket/low-latency voice paths, observability, resilience and DR, security controls, and the operational runbook.
+
+*Out of scope:* application code for the voice orchestrator and agents, prompt and model evaluation, contact-centre (CCaaS) vendor integration specifics, and enterprise landing-zone governance already owned by the platform team (management groups, central policy).
+
+h3. {anchor:design-principles}Design principles
+# *Private by default.* publicNetworkAccess = Disabled on every PaaS service; data plane over Private Link only.
+# *Identity over keys.* Local/key auth disabled; managed identities and Entra RBAC for every service-to-service call.
+# *One front door per traffic type.* Synchronous HTTP APIs go through API Management (the AI gateway); long-lived voice WebSockets go straight from Application Gateway to the voice gateway to avoid extra hops.
+# *Zone-redundant in region, recoverable across regions.* Zone redundancy for every tier that supports it; OpenAI capacity spread across regions through an APIM backend pool.
+# *Everything observable.* Diagnostic settings on every resource to one Log Analytics workspace; alerts on the signals that hurt callers first (latency, 429s, unhealthy backends).
+# *Everything as code.* No portal changes; Terraform plan on pull request, approved apply per environment.
+
+h3. {anchor:assumptions}Assumptions
+|| Item || Assumption || Change if… ||
+| Primary region | UK South (zone-redundant) | Data residency requires otherwise |
+| DR region | UK West for networking/apps; OpenAI secondary in a region with model capacity (e.g. Sweden Central), subject to data-residency sign-off | Risk team mandates UK-only processing |
+| Hybrid | ExpressRoute or S2S VPN to enterprise network lands in the hub | Existing hub is reused instead (then deploy spoke only) |
+| Voice channel | Azure Communication Services (PSTN / Direct Routing) and web/mobile WebSocket clients | A CCaaS platform streams audio instead (same ingress pattern) |
+| IaC | Terraform with azurerm 4.x and azapi 2.x, remote state in Azure Storage | Organisation standard is Bicep |
+
+*Open questions:* expected concurrent calls at peak (drives APIM units, PTU vs pay-as-you-go, ACA replica limits); whether call audio or transcripts may leave the UK; existing hub to reuse or new hub.
+
+h2. {anchor:2-logical-architecture}2. Logical architecture
+!image1.png|alt=logical architecture · hub-spoke, single public ingress, private AI services!
+
+logical architecture · hub-spoke, single public ingress, private AI services
+
+Callers reach the platform only through Azure Communication Services and the App Gateway WAF; voice media goes straight to the voice gateway, API calls go through API Management, and both reach AI services only over Private Endpoints. All spoke egress and on-prem traffic passes through the hub firewall.
+
+|| Tier || Components || Responsibility ||
+| Channels | ACS (PSTN, Teams, Direct Routing), web/mobile apps, enterprise systems | Originate calls and API requests |
+| Edge | Application Gateway WAF v2 (public + private listeners) | TLS, WAF, path routing, WebSocket upgrade |
+| Gateway | API Management (internal) | AI gateway for OpenAI, API products, auth, quotas, enterprise API facade |
+| Compute | Container Apps (internal env): voice gateway, orchestrator | Media bridging, dialogue orchestration, tool calls |
+| AI | Azure OpenAI (chat, realtime, embeddings), Speech, AI Search, Microsoft Foundry | Models, speech, grounding, agents and evaluation |
+| Data and secrets | Storage, Key Vault, Container Registry | Recordings, transcripts, knowledge, certs, images |
+| Shared connectivity (hub) | Azure Firewall, DNS Private Resolver, ER/VPN gateway, Bastion | Egress control, name resolution, hybrid link, admin access |
+| Operations | Log Analytics, Application Insights, Azure Monitor alerts | Observability and alerting |
+
+h2. {anchor:3-network-design}3. Network design
+A hub-spoke topology keeps shared connectivity (firewall, hybrid gateway, DNS resolver, Bastion) in the hub and all AI/voice workloads in one spoke, peered to the hub. Spoke egress to the internet and to the enterprise network is forced through Azure Firewall; east-west traffic inside the spoke stays on the VNet.
+
+h3. {anchor:address-plan}Address plan
+|| VNet / subnet || CIDR || Purpose || Delegation / notes ||
+| *vnet-hub* | 10.100.0.0/22 | Shared connectivity | Peered to spoke, gateway transit on |
+| AzureFirewallSubnet | 10.100.0.0/26 | Azure Firewall (Standard/Premium), zones 1-3 | Name is fixed by Azure |
+| GatewaySubnet | 10.100.0.64/27 | ExpressRoute / VPN gateway | UDR sends spoke prefixes to firewall |
+| AzureBastionSubnet | 10.100.0.128/26 | Bastion for admin access | No public IPs on VMs |
+| snet-dnsr-inbound | 10.100.1.0/28 | Private DNS Resolver inbound endpoint | Delegated Microsoft.Network/dnsResolvers |
+| snet-dnsr-outbound | 10.100.1.16/28 | Resolver outbound endpoint (forward to on-prem DNS) | Delegated Microsoft.Network/dnsResolvers |
+| snet-mgmt | 10.100.2.0/24 | Self-hosted CI/CD agents, jump hosts | Needed because data planes are private |
+| *vnet-spoke-ai* | 10.110.0.0/20 | AI and voice workloads | DNS servers = resolver inbound IP |
+| snet-appgw | 10.110.0.0/24 | Application Gateway WAF v2 | Dedicated; no UDR 0/0 |
+| snet-apim | 10.110.1.0/24 | API Management (internal VNet mode) | NSG with APIM management rules |
+| snet-aca | 10.110.2.0/23 | Container Apps environment (voice gateway, orchestrator) | Delegated Microsoft.App/environments |
+| snet-pe | 10.110.4.0/24 | All Private Endpoints | Network policies enabled for NSG/UDR on PEs |
+| snet-agents | 10.110.5.0/24 | Reserved: Foundry Agent Service VNet injection | Delegated Microsoft.App/environments |
+| (free) | 10.110.6.0 – 10.110.15.255 | Growth: AKS, Functions, second app tier | – |
+
+h3. {anchor:routing-udrs}Routing (UDRs)
+|| Route table || Applied to || Routes ||
+| rt-spoke-egress | snet-aca, snet-agents | 0.0.0.0/0 → Azure Firewall private IP |
+| rt-apim | snet-apim | 0.0.0.0/0 → firewall; ApiManagement service tag → Internet (keeps the control plane working) |
+| rt-gateway | GatewaySubnet | 10.110.0.0/20 → firewall (symmetric inspection of on-prem traffic) |
+
+Application Gateway's subnet keeps the default route: v2 gateways need direct internet for their control plane. Private Endpoint traffic stays inside the VNet because the VNet's own route is more specific than 0.0.0.0/0.
+
+h3. {anchor:network-security-groups}Network security groups
+|| NSG || Key inbound rules || Key outbound rules ||
+| nsg-appgw | Internet → 443; GatewayManager → 65200-65535; AzureLoadBalancer → any | Default |
+| nsg-apim | snet-appgw → 443; ApiManagement → 3443; AzureLoadBalancer → 6390 | Storage, Sql, AzureKeyVault, AzureMonitor → 443/1433/1886 |
+| nsg-aca | snet-appgw and snet-apim → 80/443; AzureLoadBalancer | Via firewall |
+| nsg-pe | snet-apim, snet-aca, snet-agents, snet-mgmt → 443; deny all else | – |
+
+h3. {anchor:firewall-policy}Firewall policy
+The policy allows only what workloads need: Container Apps platform dependencies (Microsoft Container Registry, Entra ID, Azure Monitor endpoints), APIM dependencies via service tags, and named enterprise API ranges on 443. DNS proxy is enabled so FQDN network rules work. Everything else is denied and logged to Log Analytics.
+
+h3. {anchor:hybrid-connectivity}Hybrid connectivity
+The enterprise network connects to the hub through ExpressRoute (preferred, private peering) or site-to-site VPN as backup. The spoke uses the hub gateway through peering (use_remote_gateways). Enterprise systems call platform APIs on APIM's private IP; the platform calls enterprise APIs through the firewall with explicit allow rules.
+
+h2. {anchor:4-private-endpoints-private-link-and-dns}4. Private Endpoints, Private Link and DNS
+Every PaaS data plane gets a Private Endpoint in snet-pe, and every Private Endpoint registers itself in a central Private DNS zone through a DNS zone group, so records are created and removed with the endpoint. Name resolution for Azure and on-prem clients goes through the Private DNS Resolver in the hub.
+
+h3. {anchor:private-endpoint-and-dns-zone-matrix}Private Endpoint and DNS zone matrix
+|| Service || PE sub-resource || Private DNS zone(s) || Notes ||
+| Azure OpenAI | account | privatelink.openai.azure.com | Custom subdomain required |
+| Speech Services | account | privatelink.cognitiveservices.azure.com | Custom subdomain required for PE + Entra auth; SDK must use the custom-domain endpoint |
+| Microsoft Foundry (AI Services account + projects) | account | privatelink.cognitiveservices.azure.com, privatelink.openai.azure.com, privatelink.services.ai.azure.com | One PE, three zones |
+| Azure AI Search | searchService | privatelink.search.windows.net | Outbound to OpenAI/Storage via shared private links |
+| Key Vault | vault | privatelink.vaultcore.azure.net | RBAC mode, purge protection |
+| Storage (blob) | blob | privatelink.blob.core.windows.net | Shared-key auth disabled |
+| Container Registry | registry | privatelink.azurecr.io | Premium SKU (PE requirement) |
+| API Management (internal) | – (VNet-injected) | azure-api.net (A records for gateway, portal, management) | Private IP only |
+| Container Apps env (internal) | – (VNet-injected) | <env default domain> with wildcard A → static IP | Lets App Gateway reach apps by FQDN |
+
+h3. {anchor:dns-resolution-flow}DNS resolution flow
+# Spoke VNet DNS servers are set to the resolver's inbound endpoint IP (10.100.1.4).
+# All Private DNS zones are linked to the hub VNet (where the resolver lives) and to the spoke VNet.
+# On-prem DNS servers get conditional forwarders for each privatelink.\* zone and azure-api.net pointing at 10.100.1.4. Clients forward the public name (for example oai-ai-prod-uks.openai.azure.com), never the privatelink name.
+# A forwarding ruleset on the outbound endpoint sends the enterprise domain (for example corp.example.com) to on-prem DNS, so Azure workloads can resolve enterprise API hostnames.
+
+h3. {anchor:vnet-integration}VNet integration
+API Management and the Container Apps environment are injected into their own subnets, so they get private IPs and use the VNet's DNS and routing. Outbound calls from both to AI services therefore resolve to Private Endpoint IPs and never cross the internet.
+
+h3. {anchor:guardrails}Guardrails
+* publicNetworkAccess = Disabled and network ACL default Deny on OpenAI, Speech, Foundry, Search, Key Vault, Storage and ACR.
+* Azure Policy (assigned at the landing-zone management group): deny public network access for Cognitive Services, Search, Key Vault and Storage; DeployIfNotExists for Private DNS zone groups so stray PEs still register.
+* Private DNS zones live in a connectivity subscription; workload pipelines get only Private DNS Zone Contributor on those zones.
+
+h2. {anchor:5-secure-connectivity-patterns-for-ai-services}5. Secure connectivity patterns for AI services
+Every service-to-service call uses a managed identity token over a Private Endpoint; no API keys exist to leak because local auth is disabled on every AI resource.
+
+h3. {anchor:patterns-by-service}Patterns by service
+|| Service || Who calls it || Path || Auth || Specific controls ||
+| Azure OpenAI (chat, embeddings) | Apps → APIM → OpenAI | APIM (snet-apim) → PE | APIM system identity, authentication-managed-identity policy | Token-rate limits per consumer, backend pool with circuit breaker, token metrics to App Insights |
+| Azure OpenAI Realtime (voice) | Voice gateway | ACA (snet-aca) → PE, WebSocket | Gateway user-assigned identity | Direct path (no APIM) to keep latency down; capacity guarded by a dedicated deployment |
+| Speech Services (STT/TTS) | Voice gateway | ACA → PE, WebSocket | Gateway identity, custom-domain endpoint | Custom subdomain mandatory; Speech SDK configured with FromEndpoint |
+| Azure AI Search | Orchestrator; Search → OpenAI and Storage for indexing | ACA → PE; Search → shared private links | Identities on both sides | Keys disabled; semantic ranker on; indexers use shared private links (approve PE connections once) |
+| Microsoft Foundry (projects, agents, evaluations) | Engineers via Bastion/VPN; orchestrator | PE (three zones) | Entra users and groups; project identity | Agent Service VNet injection into snet-agents when standard agents are used |
+| Azure Communication Services | PSTN / Teams / Direct Routing callers | ACS → Event Grid webhook and media WebSocket → App Gateway (public) | Signed JWT on callbacks validated by gateway | Only public inbound path besides web clients; WAF + JWT validation |
+| Key Vault | App Gateway (TLS cert), APIM (named values), apps | PE | Identities, RBAC | Purge protection, soft delete 90 days |
+
+h3. {anchor:rbac-matrix-data-plane-roles}RBAC matrix (data-plane roles)
+|| Identity || OpenAI || Speech || Search || Foundry || Key Vault || Storage || ACR ||
+| APIM (system) | Cognitive Services OpenAI User | – | – | – | Key Vault Secrets User | – | – |
+| Voice gateway (user-assigned) | Cognitive Services OpenAI User | Cognitive Services Speech User | Search Index Data Reader | Azure AI User | Key Vault Secrets User | Storage Blob Data Contributor | AcrPull |
+| AI Search (system) | Cognitive Services OpenAI User | – | – | – | – | Storage Blob Data Reader | – |
+| App Gateway (user-assigned) | – | – | – | – | Key Vault Secrets User | – | – |
+| Platform engineers (group) | Cognitive Services OpenAI Contributor | Cognitive Services Speech Contributor | Search Index Data Contributor | Azure AI Developer | Key Vault Administrator (PIM) | Storage Blob Data Reader | – |
+
+h3. {anchor:data-protection}Data protection
+* TLS 1.2\+ end to end, including App Gateway → backends (re-encryption) and APIM → OpenAI.
+* Customer-managed keys (Key Vault) for OpenAI, Search, Storage where the risk team requires CMK; Microsoft-managed keys by default.
+* Azure OpenAI abuse-monitoring data retention: apply for modified abuse monitoring if call content is regulated.
+* Call recordings and transcripts land only in the private Storage account, with lifecycle deletion set to the retention policy.
+
+h2. {anchor:6-traffic-routing-load-balancing-and-api-exposure}6. Traffic routing, load balancing and API exposure
+Application Gateway WAF v2 is the single regional ingress and splits traffic by path: /voice/\* and /acs/\* go straight to the voice gateway on Container Apps, /api/\* goes to API Management. APIM is the AI gateway for all synchronous model calls and the publishing point for enterprise-facing APIs.
+
+h3. {anchor:ingress-layers}Ingress layers
+|| Layer || Component || Role || Key settings ||
+| Global (optional, phase 2) | Azure Front Door Premium or Traffic Manager | Cross-region failover | Use Traffic Manager (DNS, priority routing) if WebSocket passthrough via Front Door is not confirmed for your tier |
+| Regional edge | Application Gateway WAF v2 | TLS termination, WAF, path routing, WebSocket upgrade | Zones 1-3, autoscale 2-10, DRS 2.1 in Prevention, TLS policy AppGwSslPolicy20220101S, cert from Key Vault |
+| API gateway | API Management (internal VNet) | AI gateway, API products, auth, quotas | Premium (prod, zones, multi-region) / Developer (non-prod) |
+| Compute | Container Apps (internal env) | Voice gateway, orchestrator, tools | Workload profiles, min replicas ≥ 2, zone-redundant env |
+
+h3. {anchor:app-gateway-routing-rules}App Gateway routing rules
+|| Path || Backend || Probe || Timeout || Notes ||
+| /voice/*, /acs/\* | ACA voice gateway FQDN (HTTPS) | /healthz | 300 s | WebSocket upgrade is native; app sends pings every 20-30 s |
+| /api/\* | APIM gateway (private IP / azure-api.net host) | /status-0123456789abcdef | 120 s | Host header picked from backend address |
+| default | 404 sink (APIM) | – | – | Nothing else is exposed |
+
+The App Gateway listener uses a hostname (for example voice.example.com); a private listener on the same gateway serves internal clients from the enterprise network.
+
+h3. {anchor:azure-openai-load-balancing-in-apim}Azure OpenAI load balancing in APIM
+* *Backend pool* of OpenAI accounts: primary region at priority 1, secondary region at priority 2 (or weighted across several PTU/PAYG deployments).
+* *Circuit breaker* on each backend trips on 429 and 5xx and honours Retry-After, so traffic shifts to the next backend automatically.
+* *Policies:* llm-token-limit per subscription (tokens-per-minute), llm-emit-token-metric to Application Insights by consumer and deployment, managed identity auth to the backend, and request/response logging with prompt bodies masked.
+* *PTU spill-over:* if provisioned throughput is bought, put the PTU deployment at priority 1 and pay-as-you-go at priority 2.
+
+h3. {anchor:api-exposure}API exposure
+|| Consumer || Entry || Auth || Product ||
+| Web / mobile app (customer-facing) | App Gateway public listener → APIM | Entra External ID / OAuth2 JWT validated in APIM | customer-channels |
+| Enterprise systems (CRM, case management) | APIM private IP over ExpressRoute | Entra client credentials + validate-jwt | internal-ai |
+| Platform calling enterprise APIs | APIM outbound → firewall → on-prem | mTLS or OAuth as required by each system | – |
+| ACS callbacks and media | App Gateway public listener → voice gateway | ACS-signed JWT validated by the app | – |
+
+h2. {anchor:7-real-time-voice-websocket-and-low-latency-patterns}7. Real-time voice: WebSocket and low-latency patterns
+Voice calls hold one long-lived, bidirectional WebSocket from the caller side to the voice gateway, and a second from the gateway to the model; the design keeps both inside one region and off API Management so each audio frame crosses as few hops as possible.
+
+h3. {anchor:call-flow-pstn-via-acs}Call flow (PSTN via ACS)
+# Caller dials the ACS number; ACS raises an IncomingCall event through Event Grid to [https://voice.example.com/acs/events] (App Gateway → voice gateway).
+# The voice gateway answers with Call Automation and requests *bidirectional media streaming* to wss://voice.example.com/voice/media.
+# ACS opens the media WebSocket through App Gateway to the gateway replica; audio flows as PCM 16 kHz/24 kHz frames.
+# The gateway opens a WebSocket to Azure OpenAI Realtime (gpt-realtime deployment) over the Private Endpoint, or chains Speech STT → GPT → Speech TTS for the cascaded pattern.
+# Tool calls (customer lookup, case creation) go from the gateway through APIM to enterprise APIs; grounding queries go to AI Search.
+# Barge-in: on user speech the gateway cancels the current model response and clears ACS playback.
+
+Web and mobile clients follow the same path from step 3 using a WebSocket (or WebRTC via the Realtime API for browser clients that need it).
+
+h3. {anchor:pattern-choice}Pattern choice
+|| Pattern || When || Trade-off ||
+| Speech-to-speech (OpenAI Realtime) | Natural conversation, lowest latency | Fewer voice and language options; regional model availability |
+| Cascaded (Speech STT → LLM → Speech TTS) | Custom/neural voices, strict language coverage, per-step auditing | Higher latency, more components to tune |
+| Hybrid | Realtime for dialogue, Speech for custom TTS prompts or post-call transcription | More code paths |
+
+h3. {anchor:low-latency-configuration}Low-latency configuration
+|| Component || Setting || Why ||
+| App Gateway | Backend request timeout 300 s; WebSocket upgrade native | Stops idle disconnects mid-call |
+| Voice gateway | App-level ping every 20-30 s; graceful drain on SIGTERM (terminationGracePeriodSeconds ≥ call length target) | Keeps connections alive; scale-in does not drop calls |
+| Container Apps | Min replicas ≥ 2 per zone; scale on concurrent connections (custom KEDA metric) rather than HTTP RPS | WebSockets are long-lived; RPS under-counts load |
+| Container Apps | Dedicated workload profile (D4/D8) for voice | Predictable CPU for audio encoding |
+| Azure OpenAI | Dedicated realtime deployment, ideally PTU in production | Removes noisy-neighbour 429s during calls |
+| Region alignment | ACS data location, App Gateway, ACA, OpenAI, Speech in the same region | Each cross-region hop adds round-trip time |
+| Audio | 20 ms frames; server-side VAD in Realtime; streaming TTS | Faster first audio |
+
+h3. {anchor:latency-budget-targets-to-validate-in-load-test}Latency budget (targets to validate in load test)
+|| Segment || Target ||
+| Caller → ACS → App Gateway → gateway | < 100 ms |
+| Gateway → OpenAI Realtime first audio byte | < 500 ms |
+| Tool call via APIM to enterprise API (p95) | < 400 ms |
+| End of user speech → first agent audio | < 1 s (p50), < 1.5 s (p95) |
+
+h2. {anchor:8-monitoring-logging-alerting-and-observability}8. Monitoring, logging, alerting and observability
+All platform telemetry lands in one Log Analytics workspace, and application traces land in a workspace-based Application Insights instance, so a single KQL query can follow a call from App Gateway through the voice gateway to OpenAI.
+
+h3. {anchor:telemetry-sources}Telemetry sources
+|| Source || What is collected || Destination ||
+| Diagnostic settings (all resources, allLogs + AllMetrics) | App Gateway access/WAF logs, APIM gateway logs + LLM logs, OpenAI/Speech/Search request logs, Key Vault audit, Firewall structured logs, ACA console/system logs | Log Analytics (resource-specific tables) |
+| VNet flow logs + Traffic Analytics | Accepted/denied flows per subnet | Storage + Log Analytics |
+| Application Insights (OpenTelemetry SDK) | Distributed traces per call, custom metrics: time-to-first-audio, call duration, barge-in count, tool latency | Application Insights |
+| APIM llm-emit-token-metric | Prompt/completion tokens by consumer, deployment | Application Insights custom metrics |
+| Azure Monitor metrics | Platform metrics (latency, 429s, unhealthy hosts, capacity) | Metrics store for alerts |
+
+Correlation: the voice gateway creates one callId (the ACS call connection id) and passes it as traceparent/x-correlation-id to APIM, OpenAI and enterprise APIs.
+
+h3. {anchor:alerts-deployed-by-terraform}Alerts (deployed by Terraform)
+|| Alert || Signal || Threshold (start point) || Severity ||
+| OpenAI throttling | AzureOpenAIRequests where StatusCode = 429 | > 10 in 5 min | 2 |
+| OpenAI server errors | ServerErrors (Cognitive Services) | > 5 in 5 min | 1 |
+| OpenAI latency | AzureOpenAITimeToResponse avg | > 2,000 ms over 5 min | 2 |
+| Speech errors | ServerErrors on Speech | > 5 in 5 min | 2 |
+| App Gateway unhealthy backend | UnhealthyHostCount max | > 0 for 5 min | 1 |
+| App Gateway latency | BackendLastByteResponseTime avg | > 1,500 ms | 2 |
+| APIM capacity | Capacity avg | > 75% for 15 min | 2 |
+| APIM failed requests | Requests with 5xx | > 20 in 5 min | 2 |
+| Firewall health | FirewallHealth avg | < 90% | 1 |
+| AI Search throttling | ThrottledSearchQueriesPercentage | > 5% | 2 |
+| Voice gateway restarts | ACA RestartCount | > 3 in 15 min | 2 |
+
+All alerts route to one action group (email + Teams/ITSM webhook). Severity 1 pages on-call; severity 2 raises a ticket.
+
+h3. {anchor:dashboards}Dashboards
+* *Call health:* active calls, time-to-first-audio p50/p95, dropped calls, barge-ins (App Insights workbook).
+* *AI gateway:* tokens per consumer, 429s by backend, backend pool failovers (APIM + App Insights).
+* *Network:* WAF blocks by rule, firewall denies, PE connection state, DNS resolver query volume.
+
+Log retention: 90 days interactive in Log Analytics, then archive to 1-2 years (or the regulatory minimum).
+
+h2. {anchor:9-resilience-scalability-high-availability-and-dr}9. Resilience, scalability, high availability and DR
+The platform survives a zone loss with no action (every tier is zone-redundant), survives an OpenAI regional throttle or outage automatically (APIM backend pool), and recovers from a full regional outage by failing over to a warm standby deployed from the same Terraform code.
+
+h3. {anchor:targets-to-agree-with-the-business}Targets (to agree with the business)
+|| Tier || RTO || RPO ||
+| Live voice calls | Calls in progress drop on regional failure; new calls land in DR within 30 min | n/a (stateless) |
+| AI APIs (sync) | < 5 min for model failover (automatic), < 1 h for region | n/a |
+| Search index | < 4 h (re-index from Storage or restore) | Last indexer run |
+| Recordings / transcripts (Storage) | < 4 h | < 15 min (GZRS) |
+
+h3. {anchor:high-availability-by-component}High availability by component
+|| Component || In-region HA || Cross-region ||
+| Azure Firewall | Zones 1-3 | Deployed in DR hub |
+| Application Gateway WAF v2 | Zones 1-3, autoscale min 2 | DR instance; DNS failover via Traffic Manager |
+| API Management Premium | 2\+ units across zones | Add DR region as an APIM location (multi-region gateway) |
+| Container Apps | Zone-redundant environment, min 2 replicas | DR environment, same images from geo-replicated ACR |
+| Azure OpenAI | Service-managed | Secondary account in pool; PTU in primary, PAYG or Data Zone deployments as spill-over |
+| Speech | Service-managed | Second Speech resource in DR; gateway config switches endpoint |
+| AI Search | 3 replicas (read/write SLA), zone spread where available | Second service, indexes rebuilt from Storage |
+| Storage | ZRS (in-region), GZRS for prod | Read-access secondary |
+| Key Vault | Service-managed, paired-region replica | Automatic |
+| ACS | Service-managed | Phone numbers are global; Event Grid subscription repointed to DR |
+
+h3. {anchor:scalability}Scalability
+* *Voice gateway:* KEDA scaler on active WebSocket connections per replica (target about 50, tune in load test); max replicas sized to peak concurrent calls.
+* *OpenAI:* quota per deployment raised ahead of go-live; PTU for baseline, PAYG for burst; APIM token limits stop one consumer starving others.
+* *APIM:* autoscale rule on Capacity > 70%.
+* *App Gateway:* autoscale max 10 (raise for > 10k concurrent connections).
+
+h3. {anchor:dr-runbook-summary}DR runbook (summary)
+# Confirm regional incident (Azure Service Health) and declare DR.
+# terraform apply \-var-file=env/prod-dr.tfvars if the DR stack is pilot-light; skip if warm.
+# Switch Traffic Manager priority (or let health probes do it) to the DR App Gateway.
+# Repoint the ACS Event Grid subscription to the DR webhook.
+# Validate with synthetic call test; communicate.
+# Fail back in a maintenance window once primary is healthy.
+
+Test DR twice a year and record actual RTO.
+
+h2. {anchor:10-security-and-compliance}10. Security and compliance
+The controls below are what the security and risk teams review; each is either enforced by Terraform, enforced by Azure Policy, or an operational process with a named owner.
+
+|| Control area || Control || Enforced by ||
+| Network isolation | No public data-plane endpoints on AI, data or secrets services | Terraform + Policy (deny) |
+| Network isolation | Single public ingress (App Gateway WAF, Prevention mode) | Terraform |
+| Network isolation | Egress allow-list on Azure Firewall; all denies logged | Terraform |
+| Identity | Local/key auth disabled on OpenAI, Speech, Foundry, Search, Storage | Terraform + Policy (audit/deny) |
+| Identity | Managed identities only; least-privilege data-plane roles (section 5) | Terraform |
+| Identity | Privileged roles through PIM, just-in-time | Entra ID governance |
+| Data | TLS 1.2\+ everywhere; CMK where mandated | Terraform |
+| Data | UK data residency for ACS (data_location = UK), Storage and logs; documented exception if OpenAI DR leaves the UK | Terraform + risk sign-off |
+| Data | Recording/transcript retention and deletion | Storage lifecycle policy |
+| AI safety | Azure AI Content Safety filters on every deployment; prompt shields for jailbreak/indirect injection | Deployment config |
+| AI safety | Human escalation path in the voice flow; disclosure that the caller is speaking to AI | Application + business process |
+| Threat protection | Defender for Cloud: Servers, Containers, Key Vault, Storage, APIs, AI services threat protection | Subscription config |
+| Logging | Immutable audit trail (Key Vault, Entra sign-ins, Activity Log) to Log Analytics and archive | Terraform |
+| Change | All changes via pull request, plan review, approved apply; no portal write access in prod | CI/CD + RBAC |
+
+h3. {anchor:regulatory-mapping-to-confirm-with-risk}Regulatory mapping (to confirm with risk)
+* *UK GDPR / DPA 2018:* lawful basis for call recording and AI processing, DPIA before go-live, data-subject rights over transcripts.
+* *FCA (if regulated firm):* SYSC 8 outsourcing and operational resilience (important business services, impact tolerances map to section 9 RTOs); PS21/3.
+* *PCI DSS (if card data is spoken):* pause recording and model streaming during payment capture, or route to a DTMF masking provider.
+* *EU AI Act transparency (if serving EU callers):* disclose AI interaction at call start.
+* *ISO 27001 / Cyber Essentials Plus:* controls above evidence Annex A network, access and logging controls.
+
+h2. {anchor:11-infrastructure-as-code}11. Infrastructure as Code
+The whole design is one Terraform root module (azurerm 4.x plus azapi 2.x where azurerm lacks coverage), split by concern, with per-environment tfvars and a GitHub Actions pipeline. The code package is delivered alongside this document as azure-ai-voice-platform.zip.
+
+h3. {anchor:repository-layout}Repository layout
+|| Path || Implements design section ||
+| infra/network-hub.tf | 3 – hub VNet, Azure Firewall + policy, DNS Resolver, Bastion, VPN gateway |
+| infra/network-spoke.tf | 3 – spoke VNet, subnets, NSGs, UDRs, peering |
+| infra/dns.tf | 4 – Private DNS zones and links, APIM and Container Apps zones |
+| infra/ai-services.tf | 4, 5 – OpenAI (\+ deployments), Speech, AI Search (\+ shared private links), Foundry account + project, ACS |
+| infra/security.tf | 5, 10 – identities, Key Vault, Storage, ACR, RBAC matrix |
+| infra/apim.tf + policies/openai-gateway.xml.tftpl | 6 – APIM internal, OpenAI backend pool + circuit breaker, AI gateway policy, products |
+| infra/appgw.tf | 6, 7 – App Gateway WAF v2, path routing, WebSocket timeouts |
+| infra/containerapps.tf | 7 – internal environment, voice workload profile, voice gateway app |
+| infra/monitoring.tf, infra/alerts.tf | 8 – Log Analytics, App Insights, diagnostics, flow logs, alerts |
+| infra/modules/private-endpoint | 4 – reusable PE + DNS zone group |
+| infra/env/*.tfvars, backend\-\*.hcl | Environment settings (dev, prod) |
+| .github/workflows/infra.yml | CI/CD |
+| scripts/ | Private connectivity test, shared private link approval |
+
+h3. {anchor:pipeline}Pipeline
+# *Pull request:* fmt \-check, validate, tflint, checkov, then plan on a self-hosted runner in the hub.
+# *Merge to main:* the same plan is applied after approval in a protected GitHub environment.
+# *Auth:* OIDC federation to Entra ID; no client secrets stored.
+# *Why self-hosted:* Key Vault and other data planes are private, so the runner must sit in snet-mgmt.
+
+h3. {anchor:deployment-order-and-timing}Deployment order and timing
+Terraform resolves dependencies itself; the slow steps are API Management (45-90 min for internal VNet injection), the Azure Firewall (about 10 min) and the VPN gateway (30-45 min). After the first apply: create the public DNS record, add on-prem conditional forwarders, approve AI Search shared private links, push the voice gateway image, then create the ACS Event Grid subscription. The package README lists each step.
+
+*Validation status:* the code is syntax\- and reference-checked but has not yet been applied; run terraform validate and a dev apply before promoting.
+
+h2. {anchor:12-troubleshooting-runbook}12. Troubleshooting runbook
+Most faults in a private AI platform are DNS, routing or identity, in that order; check them in that order before opening a support case.
+
+|| Symptom || Likely cause || Check || Fix ||
+| 403 Public access is disabled from OpenAI/Speech/Search | Name resolved to public IP | From the caller subnet: nslookup <name>.openai.azure.com must return 10.110.4.x | Fix zone link to hub VNet, spoke DNS servers, or on-prem conditional forwarder |
+| 401 / PermissionDenied from AI service | Missing data-plane role, or key auth used with local auth disabled | Activity log and service diagnostic logs (callerObjectId) | Assign role from section 5; switch SDK to DefaultAzureCredential |
+| Speech SDK fails while REST works | SDK using regional endpoint, not custom domain | SDK config | Use SpeechConfig.FromEndpoint("wss://<custom>.cognitiveservices.azure.com/...") |
+| App Gateway 502 | Backend unhealthy: probe path, host header, cert chain, NSG | App Gateway → Backend health blade; AGWAccessLogs serverStatus | Fix probe/host override; allow snet-appgw in backend NSG |
+| WebSocket drops at a fixed interval | Idle timeout on App Gateway or app | AGWAccessLogs duration; gateway logs | Ping every 20-30 s; raise backend timeout |
+| Calls drop during scale-in or deploy | Replica killed with live sockets | ACA system logs ContainerTerminated | Graceful drain; longer termination grace; revision traffic split |
+| High time-to-first-audio | Cross-region hop, OpenAI throttling, cold replicas | App Insights trace for the call; AzureOpenAITimeToResponse; 429 count | Align regions; PTU or extra backend; min replicas |
+| APIM 429 to clients | llm-token-limit hit, or all backends tripped | APIM ApiManagementGatewayLogs, ApiManagementGatewayLlmLog | Raise limit for consumer; add backend capacity |
+| ACA cannot pull image / start | Firewall blocking MCR or identity endpoints; ACR PE DNS | AZFWApplicationRule denies; nslookup <acr>.azurecr.io | Add FQDN rule; fix ACR zone link |
+| APIM in degraded state after deploy | NSG/UDR blocking management (3443) or dependencies | APIM Network status blade | Restore NSG rules and ApiManagement → Internet route |
+| AI Search indexer fails on OpenAI/Storage | Shared private link not approved | Search → Networking → Shared private access | Approve PE connection on target resource |
+| On-prem cannot resolve platform names | Conditional forwarders missing or pointing at privatelink names | nslookup from on-prem against resolver inbound IP 10.100.1.4 | Forward public zone names (openai.azure.com etc.) to the resolver |
+
+h3. {anchor:useful-commands}Useful commands
+{code:bash}
+# From a jump host or ACA console in the spoke
+nslookup oai-aivoice-prod-uks.openai.azure.com          # expect 10.110.4.x
+curl -sv https://oai-aivoice-prod-uks.openai.azure.com/  # expect 401 (reachable), not timeout
+az network watcher test-connectivity --source-resource <vm-id> --dest-address <fqdn> --dest-port 443
+az network nic show-effective-route-table -g <rg> -n <nic>
+{code}
+{code:kusto}
+// WAF blocks in the last hour
+AGWFirewallLogs | where TimeGenerated > ago(1h) and Action == "Blocked"
+| summarize count() by RuleId, Message, ClientIp | top 20 by count_
+{code}

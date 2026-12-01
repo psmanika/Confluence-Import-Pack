@@ -1,0 +1,23 @@
+<h2 id="v030--2026-12-01">v0.3.0 – 2026-12-01</h2>
+<ul>
+<li>All documents publishable to Confluence as a page tree (<code>docs/confluence/pages.json</code>): home, PoC overview, PoC HLD, solution design, diagrams, deployment guide, changelog.</li>
+<li><code>tools/confluence.py</code>: build (storage format, wiki markup, Word), push (create/update pages + attachments via REST API), pull (Confluence → Markdown).</li>
+<li>Make targets <code>confluence-*</code> and optional GitHub Action <code>confluence.yml</code>.</li>
+</ul>
+<h2 id="v021--2026-11-29">v0.2.1 – 2026-11-29</h2>
+<ul>
+<li>Confluence page content (wiki markup + Markdown) and publishing guide in <code>docs/confluence/</code>.</li>
+</ul>
+<h2 id="v020--2026-11-29">v0.2.0 – 2026-11-29</h2>
+<ul>
+<li>Consolidated single repository: design docs as Markdown (<code>docs/poc-hld</code>, <code>docs/solution-design</code>) with exported PDF/Word in <code>docs/exports</code>.</li>
+<li>Azure-icon diagrams with PNG previews (<code>diagrams/images</code>), draw.io source and generator.</li>
+<li><code>tools/build_bundle.py</code> to rebuild the combined design PDF; <code>Makefile</code> for common tasks.</li>
+</ul>
+<h2 id="v010--2026-11-29">v0.1.0 – 2026-11-29</h2>
+<ul>
+<li>Terraform for the AI voice platform (hub-spoke, private endpoints, APIM AI gateway, App Gateway WAF, Container Apps voice gateway, monitoring).</li>
+<li>PoC mode (<code>deploy_firewall</code>, <code>deploy_dns_resolver</code> toggles, <code>env/poc.tfvars</code>).</li>
+<li>PoC HLD, solution design, combined design PDF, diagrams.</li>
+</ul>
+<ac:structured-macro ac:name="info"><ac:rich-text-body><p>This page is generated from the ai-voice-platform Git repository (CHANGELOG.md). Edit the source and re-publish, or pull changes back with tools/confluence.py pull.</p></ac:rich-text-body></ac:structured-macro>

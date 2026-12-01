@@ -1,0 +1,99 @@
+<ac:structured-macro ac:name="toc"><ac:parameter ac:name="maxLevel">2</ac:parameter></ac:structured-macro><p>Private-by-default Azure platform for AI and real-time voice: hub-spoke networking, Private Endpoints for Azure OpenAI / AI Search / Speech / Microsoft Foundry, API Management as the AI gateway, Application Gateway WAF v2 with WebSocket routing to a Container Apps voice gateway, and full monitoring + alerting. The matching solution design (HLD) explains every decision.</p>
+<h2 id="what-gets-deployed">What gets deployed</h2>
+<table data-layout="full-width">
+<thead>
+<tr>
+<th>File</th>
+<th>Resources</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>network-hub.tf</code></td>
+<td>Hub VNet, Azure Firewall + policy (egress allow-list, DNS proxy), Private DNS Resolver (+ on-prem forwarding), optional Bastion and VPN gateway, GatewaySubnet UDR</td>
+</tr>
+<tr>
+<td><code>network-spoke.tf</code></td>
+<td>Spoke VNet, subnets (appgw, apim, aca, pe, agents), NSGs, UDRs (0/0 → firewall), peering</td>
+</tr>
+<tr>
+<td><code>dns.tf</code></td>
+<td>Private DNS zones for all Private Link services, <code>azure-api.net</code> (internal APIM), Container Apps environment domain; linked to hub + spoke</td>
+</tr>
+<tr>
+<td><code>ai-services.tf</code></td>
+<td>Azure OpenAI account(s) + deployments, Speech, AI Search (+ shared private links), Microsoft Foundry account + project (azapi), Azure Communication Services</td>
+</tr>
+<tr>
+<td><code>security.tf</code></td>
+<td>Managed identities, Key Vault (RBAC), Storage (recordings/transcripts, lifecycle), ACR Premium, all data-plane role assignments</td>
+</tr>
+<tr>
+<td><code>apim.tf</code></td>
+<td>APIM internal VNet mode, OpenAI backends + priority pool with circuit breaker, OpenAI API + AI gateway policy (managed identity, token limits, token metrics), products</td>
+</tr>
+<tr>
+<td><code>appgw.tf</code></td>
+<td>App Gateway WAF v2 (zones, autoscale), WAF policy (DRS 2.1 + bot rules), public + private listeners, <code>/voice/*</code> <code>/acs/*</code> → voice gateway, <code>/api/*</code> → APIM</td>
+</tr>
+<tr>
+<td><code>containerapps.tf</code></td>
+<td>Internal zone-redundant Container Apps environment with dedicated <code>voice</code> workload profile; voice gateway app (TCP scaling on concurrent connections, graceful drain)</td>
+</tr>
+<tr>
+<td><code>monitoring.tf</code> / <code>alerts.tf</code></td>
+<td>Log Analytics, App Insights, diagnostic settings on every resource, optional VNet flow logs + Traffic Analytics, metric alerts + action group</td>
+</tr>
+<tr>
+<td><code>modules/private-endpoint</code></td>
+<td>Reusable Private Endpoint + DNS zone group</td>
+</tr>
+</tbody>
+</table>
+<h2 id="poc-mode">PoC mode</h2>
+<p><code>env/poc.tfvars</code> deploys the same security pattern at the lowest cost: <code>deploy_firewall = false</code> (no Azure Firewall or forced-egress UDRs), <code>deploy_dns_resolver = false</code> (VNets use Azure DNS with the private zones linked), no VPN gateway, a single OpenAI region, Developer APIM, Basic AI Search and LRS storage. Bastion is on for admin access through a jump VM you create in <code>snet-mgmt</code>.</p>
+<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">bash</ac:parameter><ac:plain-text-body><![CDATA[terraform init -backend-config=env/backend-poc.hcl
+terraform apply -var-file=env/poc.tfvars]]></ac:plain-text-body></ac:structured-macro>
+<p>ACS needs a publicly trusted certificate on the App Gateway listener before PSTN testing; the self-signed certificate is only enough for internal smoke tests.</p>
+<h2 id="prerequisites">Prerequisites</h2>
+<ol type="1">
+<li>Terraform ≥ 1.9, Azure CLI, <code>jq</code>.</li>
+<li>Remote state storage account (see <code>env/backend-*.hcl</code>) with Entra auth.</li>
+<li>Deployment identity with <code>Owner</code> (or <code>Contributor</code> + <code>User Access Administrator</code>) on the subscription; federated credential for GitHub OIDC.</li>
+<li><strong>Network line of sight for the data plane.</strong> Key Vault is private, so <code>terraform apply</code> must run from a self-hosted runner in the hub (<code>snet-mgmt</code>) or, for the very first bootstrap only, with your runner's egress IP in <code>deployer_ip_ranges</code>.</li>
+<li>Azure OpenAI quota for each model/version/SKU in each region you list. Check availability before apply.</li>
+<li>A TLS certificate for the public hostname in Key Vault (prod). Dev uses a self-signed certificate.</li>
+</ol>
+<h2 id="deploy">Deploy</h2>
+<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">bash</ac:parameter><ac:plain-text-body><![CDATA[cd infra
+terraform init -backend-config=env/backend-dev.hcl
+terraform plan  -var-file=env/dev.tfvars -out tfplan
+terraform apply tfplan]]></ac:plain-text-body></ac:structured-macro>
+<p>First apply takes 60–90 minutes, mostly API Management (internal VNet injection).</p>
+<h3 id="after-the-first-apply">After the first apply</h3>
+<ol type="1">
+<li><strong>Public DNS:</strong> point <code>appgw_hostname</code> at output <code>appgw_public_ip</code>.</li>
+<li><strong>On-prem DNS:</strong> add conditional forwarders to <code>dns_resolver_inbound_ip</code> for <code>openai.azure.com</code>, <code>cognitiveservices.azure.com</code>, <code>services.ai.azure.com</code>, <code>search.windows.net</code>, <code>vaultcore.azure.net</code>, <code>blob.core.windows.net</code>, <code>azurecr.io</code>, <code>azure-api.net</code>.</li>
+<li><strong>Shared private links:</strong> <code>../scripts/approve-shared-private-links.sh &lt;ai-resource-group&gt;</code>.</li>
+<li><strong>Voice gateway image:</strong> build and push to ACR (from the private runner), then set <code>voice_gateway_image</code>, <code>voice_gateway_port</code>, <code>voice_gateway_health_path = "/healthz"</code> and re-apply.</li>
+<li><strong>ACS:</strong> buy/port numbers or configure Direct Routing; create the Event Grid <code>IncomingCall</code> subscription to output <code>acs_event_webhook_url</code> once the app is live (webhook validation needs it).</li>
+<li><strong>Verify:</strong> <code>terraform output -json &gt; tf-outputs.json &amp;&amp; ../scripts/test-private-connectivity.sh tf-outputs.json</code> from a host inside the network.</li>
+</ol>
+<h2 id="calling-the-ai-gateway">Calling the AI gateway</h2>
+<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">bash</ac:parameter><ac:plain-text-body><![CDATA[curl https://voice.example.com/api/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21 \
+  -H "api-key: <APIM subscription key>" -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"ping"}]}']]></ac:plain-text-body></ac:structured-macro>
+<p>APIM authenticates to Azure OpenAI with its managed identity. Clients never see OpenAI keys (local auth is disabled on every AI resource).</p>
+<h2 id="notes-and-known-constraints">Notes and known constraints</h2>
+<ul>
+<li>The <code>azure-api.net</code> private zone overrides <strong>all</strong> <code>*.azure-api.net</code> names for linked VNets. If workloads must call other (public) APIM instances, use a custom domain on this APIM instead.</li>
+<li>App Gateway's subnet keeps its default route (v2 control-plane requirement). All other workload subnets egress through Azure Firewall.</li>
+<li>Model names, versions and SKUs in <code>env/*.tfvars</code> are examples. Confirm current regional availability.</li>
+<li>The secondary OpenAI region in <code>prod.tfvars</code> is outside the UK. Get data-residency sign-off or replace it.</li>
+<li>APIM Premium units should be a multiple of the zone count; the code picks zones from the unit count.</li>
+<li><code>azapi</code> is used where <code>azurerm</code> has no (or incomplete) coverage: Foundry account/project and the APIM backend pool with circuit breaker.</li>
+<li>The code has been syntax-checked and reference-checked but not applied in this environment. Run <code>terraform validate</code> and a dev apply before promoting.</li>
+</ul>
+<h2 id="cicd">CI/CD</h2>
+<p><code>.github/workflows/infra.yml</code>: fmt, validate, tflint and checkov on every PR; plan on a self-hosted runner in the hub; apply after approval through a protected GitHub environment. OIDC only, no secrets.</p>
+<ac:structured-macro ac:name="info"><ac:rich-text-body><p>This page is generated from the ai-voice-platform Git repository (docs/deployment-guide.md). Edit the source and re-publish, or pull changes back with tools/confluence.py pull.</p></ac:rich-text-body></ac:structured-macro>

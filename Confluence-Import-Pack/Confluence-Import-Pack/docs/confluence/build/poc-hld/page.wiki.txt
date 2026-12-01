@@ -1,0 +1,50 @@
+{toc:maxLevel=2}
+
+Nov 27, 2026 · Mankandan
+
+h2. {anchor:1-purpose-and-scope}1. Purpose and scope
+The PoC proves that an AI voice agent can answer real phone calls on Azure with every AI service kept private, in one UK South subscription over 4-6 weeks. It keeps the production security pattern (Private Endpoints, managed identities, WAF ingress) and drops cost-heavy items (Azure Firewall, VPN gateway, DNS Resolver, multi-region, zone redundancy).
+
+*Success criteria*
+
+# A PSTN call to the ACS number is answered by the AI agent, which looks up a record through a mock enterprise API.
+# End of caller speech to first agent audio under 1.5 s (p95) at 10 concurrent calls.
+# Every AI and data endpoint resolves to a private IP; public access is refused.
+# Each call is traceable end to end in Application Insights by call ID.
+
+h2. {anchor:2-cloud-solution-design}2. Cloud solution design
+!image1.png|alt=cloud solution design · six layers, UK South, single subscription!
+
+cloud solution design · six layers, UK South, single subscription
+
+The voice gateway (highlighted) is the only component the team builds: it bridges ACS call audio to Azure OpenAI Realtime, falls back to Speech for custom voices, grounds answers in AI Search and calls the mock enterprise API through API Management. Every AI and data service has public access disabled and local (key) auth off; services authenticate with managed identities.
+
+h2. {anchor:3-network-design}3. Network design
+!image2.png|alt=network design · hub + spoke VNets, 4 spoke subnets, private DNS!
+
+network design · hub + spoke VNets, 4 spoke subnets, private DNS
+
+Only snet-appgw accepts internet traffic (NSG: 443 from Internet, GatewayManager, AzureLoadBalancer). snet-pe accepts 443 only from the App Gateway, APIM, Container Apps and management subnets; Private DNS zones (privatelink.*, azure-api.net, the Container Apps domain) make every service name resolve to its private IP. Engineers reach private services through Bastion and the jump VM.
+
+h2. {anchor:4-network-flow}4. Network flow
+!image3.png|alt=network flow · one PSTN call with a tool lookup, 8 steps!
+
+network flow · one PSTN call with a tool lookup, 8 steps
+
+1-2: ACS raises the call event to https://<host>/acs/events through the WAF. 3: the voice gateway answers via the ACS Call Automation API (HTTPS outbound). 4: ACS opens the media WebSocket to wss://<host>/voice/media. 5-6: the gateway streams audio to Azure OpenAI Realtime on its private IP and receives the reply. 7: tool calls go through APIM (managed identity, token limits) to the mock API. 8: agent audio returns to the caller over the same WebSocket.
+
+h2. {anchor:5-poc-sizing-and-path-to-production}5. PoC sizing and path to production
+|| Component || PoC choice || Production change ||
+| Egress control | NSGs only, default outbound | Azure Firewall with 0/0 UDRs |
+| DNS | Private zones linked to both VNets | DNS Private Resolver + on-prem forwarders |
+| Hybrid / admin access | Bastion + jump VM in hub | ExpressRoute / VPN gateway |
+| API Management | Developer, internal VNet | Premium, zone-redundant, multi-region |
+| App Gateway | WAF v2, 1-3 instances, Detection then Prevention | 2-10 instances across zones, Prevention |
+| Container Apps | Consumption profile, 1-5 replicas | Dedicated voice profile, zone-redundant |
+| Azure OpenAI | One account, Standard / GlobalStandard | Primary + secondary pool, PTU for baseline |
+| AI Search | Basic, 1 replica | Standard, 3 replicas |
+| Storage | LRS | ZRS / GZRS |
+
+The PoC uses the same Terraform code with env/poc.tfvars; promoting it is a settings change plus the production-only components above.
+
+*Open questions:* ACS number type for the PoC (toll-free or geographic, UK numbers need verification lead time); which enterprise API to mock; whether test calls may contain real customer data (assume no).

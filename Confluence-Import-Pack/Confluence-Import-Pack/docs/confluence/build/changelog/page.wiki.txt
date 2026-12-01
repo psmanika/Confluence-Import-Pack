@@ -1,0 +1,17 @@
+h2. {anchor:v030--2026-12-01}v0.3.0 – 2026-12-01
+* All documents publishable to Confluence as a page tree ({{docs/confluence/pages.json}}): home, PoC overview, PoC HLD, solution design, diagrams, deployment guide, changelog.
+* {{tools/confluence.py}}: build (storage format, wiki markup, Word), push (create/update pages + attachments via REST API), pull (Confluence → Markdown).
+* Make targets {{confluence\-\*}} and optional GitHub Action {{confluence.yml}}.
+
+h2. {anchor:v021--2026-11-29}v0.2.1 – 2026-11-29
+* Confluence page content (wiki markup + Markdown) and publishing guide in {{docs/confluence/}}.
+
+h2. {anchor:v020--2026-11-29}v0.2.0 – 2026-11-29
+* Consolidated single repository: design docs as Markdown ({{docs/poc-hld}}, {{docs/solution-design}}) with exported PDF/Word in {{docs/exports}}.
+* Azure-icon diagrams with PNG previews ({{diagrams/images}}), draw.io source and generator.
+* {{tools/build_bundle.py}} to rebuild the combined design PDF; {{Makefile}} for common tasks.
+
+h2. {anchor:v010--2026-11-29}v0.1.0 – 2026-11-29
+* Terraform for the AI voice platform (hub-spoke, private endpoints, APIM AI gateway, App Gateway WAF, Container Apps voice gateway, monitoring).
+* PoC mode ({{deploy_firewall}}, {{deploy_dns_resolver}} toggles, {{env/poc.tfvars}}).
+* PoC HLD, solution design, combined design PDF, diagrams.

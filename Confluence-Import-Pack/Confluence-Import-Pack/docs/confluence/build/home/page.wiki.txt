@@ -1,0 +1,15 @@
+Design, diagrams and infrastructure-as-code for an AI voice agent platform on Azure: Azure OpenAI (Realtime), Speech, AI Search and Microsoft Foundry kept fully private behind Private Endpoints, with Application Gateway WAF and Azure Communication Services as the only public entry points.
+
+!architecture-network.png|alt=Azure architecture and network design!
+
+h2. {anchor:pages-in-this-section}Pages in this section
+|| Page || What it covers ||
+| PoC – Overview | Summary, success criteria, plan, risks and decisions for the 4-6 week PoC |
+| PoC – High-Level Design | Scope, cloud solution design, network design, network flow, path to production |
+| Solution Design (target state) | Full design: networking, Private Endpoints and DNS, AI connectivity, routing, real-time voice, observability, DR, security, IaC, runbook |
+| Architecture diagrams | Azure-icon architecture/network design and network flow, with editable draw.io source |
+| Deployment guide (Terraform) | Prerequisites, PoC deploy, post-deployment steps, CI/CD |
+| Changelog | Release notes for the design pack and code |
+
+h2. {anchor:source-of-truth}Source of truth
+These pages are generated from the {{ai-voice-platform}} Git repository ({{docs/confluence}}). Edit the Markdown in the repository and run {{python3 tools/confluence.py push}}, or edit in Confluence and run {{python3 tools/confluence.py pull}} to bring changes back into the repository for review.

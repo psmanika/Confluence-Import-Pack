@@ -1,0 +1,70 @@
+{toc:maxLevel=2}
+
+Private-by-default Azure platform for AI and real-time voice: hub-spoke networking, Private Endpoints for Azure OpenAI / AI Search / Speech / Microsoft Foundry, API Management as the AI gateway, Application Gateway WAF v2 with WebSocket routing to a Container Apps voice gateway, and full monitoring + alerting. The matching solution design (HLD) explains every decision.
+
+h2. {anchor:what-gets-deployed}What gets deployed
+|| File || Resources ||
+| {{network-hub.tf}} | Hub VNet, Azure Firewall + policy (egress allow-list, DNS proxy), Private DNS Resolver (\+ on-prem forwarding), optional Bastion and VPN gateway, GatewaySubnet UDR |
+| {{network-spoke.tf}} | Spoke VNet, subnets (appgw, apim, aca, pe, agents), NSGs, UDRs (0/0 → firewall), peering |
+| {{dns.tf}} | Private DNS zones for all Private Link services, {{azure-api.net}} (internal APIM), Container Apps environment domain; linked to hub + spoke |
+| {{ai-services.tf}} | Azure OpenAI account(s) + deployments, Speech, AI Search (\+ shared private links), Microsoft Foundry account + project (azapi), Azure Communication Services |
+| {{security.tf}} | Managed identities, Key Vault (RBAC), Storage (recordings/transcripts, lifecycle), ACR Premium, all data-plane role assignments |
+| {{apim.tf}} | APIM internal VNet mode, OpenAI backends + priority pool with circuit breaker, OpenAI API + AI gateway policy (managed identity, token limits, token metrics), products |
+| {{appgw.tf}} | App Gateway WAF v2 (zones, autoscale), WAF policy (DRS 2.1 + bot rules), public + private listeners, {{/voice/\*}} {{/acs/\*}} → voice gateway, {{/api/\*}} → APIM |
+| {{containerapps.tf}} | Internal zone-redundant Container Apps environment with dedicated {{voice}} workload profile; voice gateway app (TCP scaling on concurrent connections, graceful drain) |
+| {{monitoring.tf}} / {{alerts.tf}} | Log Analytics, App Insights, diagnostic settings on every resource, optional VNet flow logs + Traffic Analytics, metric alerts + action group |
+| {{modules/private-endpoint}} | Reusable Private Endpoint + DNS zone group |
+
+h2. {anchor:poc-mode}PoC mode
+{{env/poc.tfvars}} deploys the same security pattern at the lowest cost: {{deploy_firewall = false}} (no Azure Firewall or forced-egress UDRs), {{deploy_dns_resolver = false}} (VNets use Azure DNS with the private zones linked), no VPN gateway, a single OpenAI region, Developer APIM, Basic AI Search and LRS storage. Bastion is on for admin access through a jump VM you create in {{snet-mgmt}}.
+
+{code:bash}
+terraform init -backend-config=env/backend-poc.hcl
+terraform apply -var-file=env/poc.tfvars
+{code}
+ACS needs a publicly trusted certificate on the App Gateway listener before PSTN testing; the self-signed certificate is only enough for internal smoke tests.
+
+h2. {anchor:prerequisites}Prerequisites
+# Terraform ≥ 1.9, Azure CLI, {{jq}}.
+# Remote state storage account (see {{env/backend\-\*.hcl}}) with Entra auth.
+# Deployment identity with {{Owner}} (or {{Contributor}} + {{User Access Administrator}}) on the subscription; federated credential for GitHub OIDC.
+# *Network line of sight for the data plane.* Key Vault is private, so {{terraform apply}} must run from a self-hosted runner in the hub ({{snet-mgmt}}) or, for the very first bootstrap only, with your runner's egress IP in {{deployer_ip_ranges}}.
+# Azure OpenAI quota for each model/version/SKU in each region you list. Check availability before apply.
+# A TLS certificate for the public hostname in Key Vault (prod). Dev uses a self-signed certificate.
+
+h2. {anchor:deploy}Deploy
+{code:bash}
+cd infra
+terraform init -backend-config=env/backend-dev.hcl
+terraform plan  -var-file=env/dev.tfvars -out tfplan
+terraform apply tfplan
+{code}
+First apply takes 60–90 minutes, mostly API Management (internal VNet injection).
+
+h3. {anchor:after-the-first-apply}After the first apply
+# *Public DNS:* point {{appgw_hostname}} at output {{appgw_public_ip}}.
+# *On-prem DNS:* add conditional forwarders to {{dns_resolver_inbound_ip}} for {{openai.azure.com}}, {{cognitiveservices.azure.com}}, {{services.ai.azure.com}}, {{search.windows.net}}, {{vaultcore.azure.net}}, {{blob.core.windows.net}}, {{azurecr.io}}, {{azure-api.net}}.
+# *Shared private links:* {{../scripts/approve-shared-private-links.sh <ai-resource-group>}}.
+# *Voice gateway image:* build and push to ACR (from the private runner), then set {{voice_gateway_image}}, {{voice_gateway_port}}, {{voice_gateway_health_path = "/healthz"}} and re-apply.
+# *ACS:* buy/port numbers or configure Direct Routing; create the Event Grid {{IncomingCall}} subscription to output {{acs_event_webhook_url}} once the app is live (webhook validation needs it).
+# *Verify:* {{terraform output \-json > tf-outputs.json \&\& ../scripts/test-private-connectivity.sh tf-outputs.json}} from a host inside the network.
+
+h2. {anchor:calling-the-ai-gateway}Calling the AI gateway
+{code:bash}
+curl https://voice.example.com/api/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21 \
+  -H "api-key: <APIM subscription key>" -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"ping"}]}'
+{code}
+APIM authenticates to Azure OpenAI with its managed identity. Clients never see OpenAI keys (local auth is disabled on every AI resource).
+
+h2. {anchor:notes-and-known-constraints}Notes and known constraints
+* The {{azure-api.net}} private zone overrides *all* {{\*.azure-api.net}} names for linked VNets. If workloads must call other (public) APIM instances, use a custom domain on this APIM instead.
+* App Gateway's subnet keeps its default route (v2 control-plane requirement). All other workload subnets egress through Azure Firewall.
+* Model names, versions and SKUs in {{env/*.tfvars}} are examples. Confirm current regional availability.
+* The secondary OpenAI region in {{prod.tfvars}} is outside the UK. Get data-residency sign-off or replace it.
+* APIM Premium units should be a multiple of the zone count; the code picks zones from the unit count.
+* {{azapi}} is used where {{azurerm}} has no (or incomplete) coverage: Foundry account/project and the APIM backend pool with circuit breaker.
+* The code has been syntax-checked and reference-checked but not applied in this environment. Run {{terraform validate}} and a dev apply before promoting.
+
+h2. {anchor:cicd}CI/CD
+{{.github/workflows/infra.yml}}: fmt, validate, tflint and checkov on every PR; plan on a self-hosted runner in the hub; apply after approval through a protected GitHub environment. OIDC only, no secrets.
